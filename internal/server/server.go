@@ -284,6 +284,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 
 	key, err := s.KeyResolver(r.Context())
 	if err != nil {
+		log.Printf("transcribe: key: %v", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -291,6 +292,8 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		Key: key, Langs: s.Langs,
 	})
 	if err != nil {
+		// The provider error can echo request data; never let the key reach the journal.
+		log.Printf("transcribe: %s", strings.ReplaceAll(err.Error(), key, "[key]"))
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

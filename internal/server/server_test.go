@@ -1,8 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +20,7 @@ import (
 	"github.com/angelospk/soniox-core/internal/audio"
 	"github.com/angelospk/soniox-core/internal/cleanup"
 	"github.com/angelospk/soniox-core/internal/soniox"
+	"github.com/angelospk/soniox-core/internal/transcribe"
 )
 
 // Live /live WebSocket test against the real Soniox API.
@@ -390,4 +395,28 @@ func TestHandleReviewMode(t *testing.T) {
 			t.Fatalf("response gained fields: %+v", out)
 		}
 	})
+}
+
+func TestTranscribeErrorLogOmitsKey(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	const key = "tmp-secret-key-123"
+	s := &Server{
+		KeyResolver: func(context.Context) (string, error) { return key, nil },
+		TranscribeFile: func(context.Context, string, transcribe.FileOptions) (transcribe.Result, error) {
+			return transcribe.Result{}, fmt.Errorf("disconnected: bad key %s", key)
+		},
+	}
+	body := &bytes.Buffer{}
+	mw := multipart.NewWriter(body)
+	fw, _ := mw.CreateFormFile("file", "a.ogg")
+	fw.Write([]byte("x"))
+	mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/transcribe", body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	s.handleTranscribe(httptest.NewRecorder(), req)
+	if strings.Contains(buf.String(), key) || !strings.Contains(buf.String(), "transcribe:") {
+		t.Fatalf("log = %q", buf.String())
+	}
 }
