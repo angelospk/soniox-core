@@ -1,5 +1,7 @@
 # soniox-core
 
+<a href="https://deepwiki.com/angelospk/soniox-core"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
+
 A fast, concurrent **Go** core for the Soniox dictation stack — the engine behind
 the [soniox-dictate](https://github.com/angelospk/soniox-dictate) tool, rebuilt to
 be performant, dependency-light, and runnable **as a server**.
