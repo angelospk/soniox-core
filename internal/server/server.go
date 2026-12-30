@@ -95,7 +95,7 @@ func checkOrigin(r *http.Request) bool {
 		return false
 	}
 	switch u.Hostname() {
-	case "127.0.0.1", "localhost", "::1":
+	case "127.0.0.1", "localhost", "::1", "minipc.tail11f3d4.ts.net":
 		return true
 	default:
 		return false
