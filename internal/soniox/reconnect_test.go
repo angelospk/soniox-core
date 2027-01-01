@@ -118,6 +118,12 @@ func TestStreamSendErrorExhaustsRetries(t *testing.T) {
 }
 
 func TestStreamDetailedReconnect(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkReconnectRate(t, 0, 24000) })
+	t.Run("negative", func(t *testing.T) { checkReconnectRate(t, -1, 24000) })
+	t.Run("16kHz", func(t *testing.T) { checkReconnectRate(t, 16000, 16000) })
+}
+
+func checkReconnectRate(t *testing.T, rate, wantRate int) {
 	start, end := 5, 20
 	rec := &fakeRec{failOn: map[int]bool{2: true}, results: []sdk.Response{
 		{Tokens: []sdk.Token{{Text: "one", IsFinal: true, StartMs: &start, EndMs: &end, Confidence: .2}, {Text: "draft"}}},
@@ -125,14 +131,14 @@ func TestStreamDetailedReconnect(t *testing.T) {
 	}}
 	useFake(t, rec)
 	audio := make(chan []byte, 2)
-	audio <- make([]byte, ChunkBytes(125))
-	audio <- make([]byte, ChunkBytes(250))
+	audio <- make([]byte, wantRate*2/8 /* 125 ms */)
+	audio <- make([]byte, wantRate*2/4 /* 250 ms */)
 	close(audio)
 	var seen []TimedToken
 	var batches []int
 	var text string
 	var ranges []LowConfRange
-	result, err := StreamDetailed(context.Background(), Options{LanguageHintsStrict: true, Diarization: true}, audio, Callbacks{
+	result, err := StreamDetailed(context.Background(), Options{SampleRate: rate, LanguageHintsStrict: true, Diarization: true}, audio, Callbacks{
 		OnFinalTokens: func(tokens []TimedToken) {
 			batches = append(batches, len(tokens))
 			seen = append(seen, tokens...)
@@ -147,6 +153,9 @@ func TestStreamDetailedReconnect(t *testing.T) {
 		t.Fatalf("sessions=%d sends=%d", len(rec.starts), rec.sends)
 	}
 	for _, opt := range rec.starts {
+		if opt.SampleRate != wantRate {
+			t.Errorf("session rate = %d, want %d", opt.SampleRate, wantRate)
+		}
 		if !opt.LanguageHintsStrict || !opt.EnableSpeakerDiarization {
 			t.Fatal("missing session options")
 		}

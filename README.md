@@ -105,11 +105,15 @@ soniox serve --addr :8722                      # run the service
 | route | method | what |
 |---|---|---|
 | `/healthz` | GET | liveness |
-| `/live` | WS | stream binary PCM (s16le mono 24kHz) frames; receive JSON `{type: partial\|final\|done, text}`; send text `"done"` to finalize. `?lang=el&lang=en` to override. |
+| `/live` | WS | stream binary PCM (s16le mono, 24 kHz by default) frames; receive JSON `{type: partial\|final\|done, text}`; send text `"done"` to finalize. `?lang=el&lang=en` to override. |
 | `/transcribe` | POST | multipart `file` → JSON `{raw, cleaned, jobs, segments, duration_s, profile, lang, model, cleanup}`; uses the active shared cleanup preferences |
 | `/clean` | POST | JSON `{text, profile, lang, adhoc}` → run the cleanup chain over already-transcribed text |
 | `/alternatives` | POST | JSON `{text, items, lang}` → alternative phrasings for the given spans |
 | `/reconnect` | POST | force a fresh Soniox key → `{ok, source, hint}`. A no-op success with `SONIOX_API_KEY`; otherwise re-runs `SONIOX_KEY_COMMAND` |
+
+Use `/live?rate=16000` for 16 kHz audio. An omitted or empty `rate` defaults to
+`24000`. Other than `16000` and `24000`, nonempty values return HTTP 400 before
+the WebSocket upgrade.
 
 Each `/live` connection sends terms from `~/.soniox-dictate/vocabulary.txt` to
 Soniox to help recognize names and phrases. Use one term per line. Blank lines
@@ -121,7 +125,8 @@ then query), ignoring case and keeping the first spelling. Use
 cleanup unchanged.
 
 With `/live?diarization=1`, the server also sends `final_tokens` events with
-a `tokens` array containing timing and speaker labels when available.
+a `tokens` array containing timing and speaker labels when available. After a
+`reconnecting` event, speaker IDs may reset in the new upstream session.
 
 ## Layout
 

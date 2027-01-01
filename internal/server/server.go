@@ -160,10 +160,20 @@ func (s *Server) liveContextTerms(query url.Values) []string {
 	return terms
 }
 
-// handleLive: client streams binary PCM (s16le mono 24kHz) frames; the server
+// handleLive: client streams binary PCM (s16le mono 16 or 24 kHz) frames; the server
 // proxies to Soniox and streams JSON results back, finalizing when the client
 // sends a text "done" frame or closes the socket.
 func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	rate := soniox.SampleRate
+	switch query.Get("rate") {
+	case "", "24000":
+	case "16000":
+		rate = 16000
+	default:
+		http.Error(w, "rate must be 16000 or 24000", http.StatusBadRequest)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -194,7 +204,6 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	go pumpAudio(conn.ReadMessage, audio, stop, st.addAudio, st.clientGone)
 
 	langs := s.Langs
-	query := r.URL.Query()
 	if q := query["lang"]; len(q) > 0 {
 		langs = q
 	}
@@ -218,6 +227,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 		// matters if a drop forces a reconnect after the key has rotated. The
 		// upfront KeyResolver above stays for fail-fast (clear error, no key at all).
 		soniox.Options{
+			SampleRate:        rate,
 			APIKeyFunc:        func() (string, error) { return s.KeyResolver(r.Context()) },
 			APIKey:            key,
 			Langs:             langs,
@@ -246,7 +256,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 				writeJSON(conn, &writeMu, map[string]any{"type": "reconnecting", "attempt": n})
 			},
 		})
-	log.Print(st.line(len(strings.TrimSpace(full)), err))
+	log.Print(st.line(rate, len(strings.TrimSpace(full)), err))
 	if err != nil {
 		writeJSON(conn, &writeMu, map[string]any{"type": "error", "message": err.Error()})
 		return

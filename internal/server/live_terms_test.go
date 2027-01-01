@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -34,12 +35,15 @@ func TestLiveContextTerms(t *testing.T) {
 		name, query string
 		want        []string
 		diarize     bool
+		rate        int
 	}{
-		{"automatic", "", []string{"OpenCouncil", "Acme, Inc."}, false},
-		{"merge", "terms=a,b&terms=c&terms=OPENCOUNCIL,,+B+", []string{"OpenCouncil", "Acme, Inc.", "a", "b", "c"}, false},
-		{"explicit only", "vocab=0&terms=Foo,foo", []string{"Foo"}, false},
-		{"disabled", "vocab=FaLsE", nil, false},
-		{"speakers", "diarization=1", []string{"OpenCouncil", "Acme, Inc."}, true},
+		{"automatic", "", []string{"OpenCouncil", "Acme, Inc."}, false, 24000},
+		{"merge", "terms=a,b&terms=c&terms=OPENCOUNCIL,,+B+", []string{"OpenCouncil", "Acme, Inc.", "a", "b", "c"}, false, 24000},
+		{"explicit only", "vocab=0&terms=Foo,foo", []string{"Foo"}, false, 24000},
+		{"disabled", "vocab=FaLsE", nil, false, 24000},
+		{"speakers", "diarization=1&rate=16000&vocab=0&terms=Council", []string{"Council"}, true, 16000},
+		{"empty rate", "rate=&vocab=0", nil, false, 24000},
+		{"explicit rate", "rate=24000&vocab=0", nil, false, 24000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/live?autoclean=0&"+tc.query, nil)
@@ -56,6 +60,9 @@ func TestLiveContextTerms(t *testing.T) {
 				t.Fatalf("final = %v", final)
 			}
 			opt := <-opts
+			if opt.SampleRate != tc.rate {
+				t.Errorf("rate = %d, want %d", opt.SampleRate, tc.rate)
+			}
 			if !slices.Equal(opt.ContextTerms, tc.want) || opt.Diarization != tc.diarize {
 				t.Errorf("terms = %q, diarization = %v", opt.ContextTerms, opt.Diarization)
 			}
@@ -123,4 +130,15 @@ func TestLiveContextTermBudgetAndGreek(t *testing.T) {
 			t.Fatalf("total runes %d exceeded 4000 budget", totalRunes)
 		}
 	})
+}
+
+func TestLiveRejectsInvalidRateBeforeUpgrade(t *testing.T) {
+	for _, rate := range []string{"8000", "abc"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/live?rate="+rate, nil)
+		(&Server{}).handleLive(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "rate must be 16000 or 24000") {
+			t.Errorf("rate=%s: got %d %q", rate, w.Code, w.Body.String())
+		}
+	}
 }

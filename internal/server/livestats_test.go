@@ -21,15 +21,18 @@ func TestLiveStatsAudioPeak(t *testing.T) {
 func TestLiveStatsLine(t *testing.T) {
 	s := liveStats{start: time.Now().Add(-90 * time.Second), audioBytes: 4320000, peak: 9000,
 		partials: 0, finals: 0, reconnects: 2, client: "read: reset"}
-	got := s.line(0, errors.New("disconnected: x"))
+	got := s.line(24000, 0, errors.New("disconnected: x"))
 	for _, want := range []string{"live end", "dur=90", "audioS=90.0", "peak=9000", "partials=0", "finals=0",
 		"reconnects=2", "chars=0", "EMPTY", `err="disconnected: x"`, `client="read: reset"`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
 		}
 	}
+	if got := s.line(16000, 0, nil); !strings.Contains(got, "audioS=135.0") {
+		t.Errorf("wrong 16 kHz duration: %s", got)
+	}
 	ok3 := liveStats{start: time.Now(), finals: 3}
-	if ok := ok3.line(42, nil); strings.Contains(ok, "EMPTY") || !strings.Contains(ok, "chars=42") {
+	if ok := ok3.line(24000, 42, nil); strings.Contains(ok, "EMPTY") || !strings.Contains(ok, "chars=42") {
 		t.Fatalf("got %q", ok)
 	}
 }
@@ -41,7 +44,7 @@ func TestLiveStatsPartialText(t *testing.T) {
 	s.partial("")
 	s.partial("καλη")
 	s.partial("κα")
-	if got := s.line(0, nil); !strings.Contains(got, "partials=3") || !strings.Contains(got, "ptext=4") {
+	if got := s.line(24000, 0, nil); !strings.Contains(got, "partials=3") || !strings.Contains(got, "ptext=4") {
 		t.Fatalf("line = %q", got)
 	}
 }

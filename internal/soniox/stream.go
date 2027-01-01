@@ -29,6 +29,7 @@ var (
 
 // Options configure a streaming session.
 type Options struct {
+	SampleRate          int                    // PCM samples per second; nonpositive uses 24000
 	APIKey              string                 // static key
 	APIKeyFunc          func() (string, error) // dynamic key; wins over APIKey
 	Langs               []string
@@ -119,7 +120,11 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 	done := func() { once.Do(func() { close(finished) }) }
 
 	// Sessions run sequentially. The sender joins before the next session starts.
-	baseOffsetMs := int(*priorSentBytes * 1000 / (SampleRate * 2))
+	sampleRate := opt.SampleRate
+	if sampleRate <= 0 {
+		sampleRate = SampleRate
+	}
+	baseOffsetMs := int(*priorSentBytes * 1000 / (int64(sampleRate) * 2))
 	lastEndMs := baseOffsetMs
 	mu.Lock()
 	if n := len(asm.tokens); n > 0 && asm.tokens[n-1].EndMs > lastEndMs {
@@ -203,7 +208,7 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 	sessOpts := sdk.SessionOptions{
 		Model:                    Model,
 		AudioFormat:              AudioFormat,
-		SampleRate:               SampleRate,
+		SampleRate:               sampleRate,
 		NumChannels:              NumChannels,
 		LanguageHints:            opt.Langs,
 		LanguageHintsStrict:      opt.LanguageHintsStrict,

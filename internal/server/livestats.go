@@ -7,8 +7,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
-
-	"github.com/angelospk/soniox-core/internal/soniox"
 )
 
 // liveStats counts what one /live session received and produced, so a dictation
@@ -67,10 +65,10 @@ func (s *liveStats) inc(n *int) {
 
 // line is the one log line written when the session ends. EMPTY marks a session
 // that produced no text at all.
-func (s *liveStats) line(chars int, err error) string {
+func (s *liveStats) line(rate, chars int, err error) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	audioS := float64(s.audioBytes) / float64(soniox.SampleRate*2)
+	audioS := float64(s.audioBytes) / float64(rate*2)
 	l := fmt.Sprintf("live end dur=%.0f audioS=%.1f peak=%d partials=%d finals=%d reconnects=%d ptext=%d chars=%d",
 		time.Since(s.start).Seconds(), audioS, s.peak, s.partials, s.finals, s.reconnects, s.ptext, chars)
 	if err != nil {
