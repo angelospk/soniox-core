@@ -17,7 +17,7 @@ const (
 	NumChannels = 1
 	AudioFormat = "pcm_s16le"
 	// Model is pinned (not sdk.DefaultModel, which still names the retired v4).
-	Model = "stt-rt-v5"
+	Model = "stt-rt-v6"
 )
 
 // ChunkBytes is the byte size of a ms-millisecond PCM s16le mono chunk.
