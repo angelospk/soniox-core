@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
@@ -36,6 +37,7 @@ type Server struct {
 	// cache) and returns a user-facing status. nil → /reconnect 503s.
 	Reconnect func(context.Context) (config.ReconnectStatus, error)
 	// Test seams; nil uses the production implementation.
+	stream         func(context.Context, soniox.Options, <-chan []byte, soniox.Callbacks) (string, error)
 	TranscribeFile func(context.Context, string, transcribe.FileOptions) (transcribe.Result, error)
 	Clean          func(context.Context, string, string, cleanup.Options) cleanup.Result
 	// LowConfThreshold flags STT words below this min-confidence to the client (0 → default).
@@ -104,6 +106,60 @@ func checkOrigin(r *http.Request) bool {
 	}
 }
 
+// liveContextTerms preserves commas in file entries. Only query values use CSV-style separators.
+// Enforces both a term count cap (500) and a conservative total rune budget (4,000 runes including
+// separators) so a huge vocabulary file or pasted line cannot exceed Soniox's 8,000-token context
+// limit and trigger a 400 invalid_request disconnect.
+func (s *Server) liveContextTerms(query url.Values) []string {
+	const (
+		maxTerms = 500
+		maxRunes = 4000
+	)
+	var terms []string
+	usedRunes := 0
+	seen := make(map[string]bool)
+	add := func(term string) {
+		term = strings.TrimSpace(strings.TrimPrefix(term, "\uFEFF"))
+		if term == "" {
+			return
+		}
+		key := strings.ToUpper(term)
+		if seen[key] {
+			return
+		}
+		cost := utf8.RuneCountInString(term)
+		if len(terms) > 0 {
+			cost += 2 // separator overhead
+		}
+		if usedRunes+cost > maxRunes {
+			return
+		}
+		seen[key] = true
+		usedRunes += cost
+		terms = append(terms, term)
+	}
+	if v := query.Get("vocab"); v != "0" && !strings.EqualFold(v, "false") {
+		for line := range strings.SplitSeq(s.readVocab(), "\n") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "\uFEFF"))
+			if !strings.HasPrefix(line, "#") {
+				add(line)
+				if len(terms) == maxTerms {
+					return terms
+				}
+			}
+		}
+	}
+	for _, value := range query["terms"] {
+		for term := range strings.SplitSeq(value, ",") {
+			add(term)
+			if len(terms) == maxTerms {
+				return terms
+			}
+		}
+	}
+	return terms
+}
+
 // handleLive: client streams binary PCM (s16le mono 24kHz) frames; the server
 // proxies to Soniox and streams JSON results back, finalizing when the client
 // sends a text "done" frame or closes the socket.
@@ -138,11 +194,23 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	go pumpAudio(conn.ReadMessage, audio, stop, st.addAudio, st.clientGone)
 
 	langs := s.Langs
-	if q := r.URL.Query()["lang"]; len(q) > 0 {
+	query := r.URL.Query()
+	if q := query["lang"]; len(q) > 0 {
 		langs = q
 	}
 
-	full, err := soniox.Stream(r.Context(),
+	diarization := query.Get("diarization")
+	var onFinalTokens func([]soniox.TimedToken)
+	if diarization == "1" || strings.EqualFold(diarization, "true") {
+		onFinalTokens = func(tokens []soniox.TimedToken) {
+			writeJSON(conn, &writeMu, map[string]any{"type": "final_tokens", "tokens": tokens})
+		}
+	}
+	stream := s.stream
+	if stream == nil {
+		stream = soniox.Stream
+	}
+	full, err := stream(r.Context(),
 		// APIKeyFunc (dynamic) so a mid-stream reconnect re-reads the freshest temp
 		// key from the cache rather than retrying with the one resolved at connect.
 		// Soniox only checks the key at the handshake, so a long recording that
@@ -154,10 +222,13 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 			APIKey:            key,
 			Langs:             langs,
 			EndpointDetection: false,
+			ContextTerms:      s.liveContextTerms(query),
+			Diarization:       onFinalTokens != nil,
 			LowConfThreshold:  s.LowConfThreshold,
 		},
 		audio,
 		soniox.Callbacks{
+			OnFinalTokens: onFinalTokens,
 			OnFinal: func(t string, low []soniox.LowConfRange) {
 				st.inc(&st.finals)
 				m := map[string]any{"type": "final", "text": t}
@@ -188,7 +259,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 	// prompting on demand; quick mode omits the param and keeps auto-clean.
 	var cleaned string
 	var meta cleanupMeta
-	if r.URL.Query().Get("autoclean") == "0" {
+	if query.Get("autoclean") == "0" {
 		cleaned, meta = s.skipClean(full)
 	} else {
 		cleaned, meta = s.cleanLive(r.Context(), conn, &writeMu, full)
@@ -672,7 +743,7 @@ func (s *Server) readVocab() string {
 		return s.Vocab
 	}
 	var lines []string
-	for _, ln := range strings.Split(string(b), "\n") {
+	for _, ln := range strings.Split(strings.TrimPrefix(string(b), "\uFEFF"), "\n") {
 		if ln = strings.TrimSpace(ln); ln != "" && !strings.HasPrefix(ln, "#") {
 			lines = append(lines, ln)
 		}

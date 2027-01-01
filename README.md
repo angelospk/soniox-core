@@ -111,6 +111,18 @@ soniox serve --addr :8722                      # run the service
 | `/alternatives` | POST | JSON `{text, items, lang}` → alternative phrasings for the given spans |
 | `/reconnect` | POST | force a fresh Soniox key → `{ok, source, hint}`. A no-op success with `SONIOX_API_KEY`; otherwise re-runs `SONIOX_KEY_COMMAND` |
 
+Each `/live` connection sends terms from `~/.soniox-dictate/vocabulary.txt` to
+Soniox to help recognize names and phrases. Use one term per line. Blank lines
+and lines starting with `#` are ignored. Append terms with
+`/live?terms=a,b&terms=c`. Up to 500 unique terms within a 4,000-rune budget
+(including separators; oversized entries are skipped) win in order (file first,
+then query), ignoring case and keeping the first spelling. Use
+`/live?vocab=0&terms=a,b` to send only explicit terms. This setting leaves
+cleanup unchanged.
+
+With `/live?diarization=1`, the server also sends `final_tokens` events with
+a `tokens` array containing timing and speaker labels when available.
+
 ## Layout
 
 ```
