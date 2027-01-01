@@ -3,6 +3,7 @@ package soniox
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -24,15 +25,23 @@ type fakeRec struct {
 	failOn   map[int]bool
 	got      [][]byte // chunks accepted, in order
 	failAll  bool
+	starts   []sdk.SessionOptions
+	results  []sdk.Response
 }
 
-func (f *fakeClient) Start(context.Context, sdk.SessionOptions) error { return nil }
+func (f *fakeClient) Start(_ context.Context, opt sdk.SessionOptions) error {
+	f.rec.starts = append(f.rec.starts, opt)
+	return nil
+}
 func (f *fakeClient) SendAudio(b []byte) error {
 	f.rec.mu.Lock()
 	defer f.rec.mu.Unlock()
 	f.rec.sends++
 	if f.rec.failAll || f.rec.failOn[f.rec.sends] {
 		return errors.New("write deadline exceeded")
+	}
+	if i := len(f.rec.got); i < len(f.rec.results) {
+		f.opts.OnResult(&f.rec.results[i])
 	}
 	f.rec.got = append(f.rec.got, append([]byte(nil), b...))
 	return nil
@@ -105,5 +114,52 @@ func TestStreamSendErrorExhaustsRetries(t *testing.T) {
 	}
 	if rec.sessions != maxReconnects+1 {
 		t.Fatalf("sessions=%d", rec.sessions)
+	}
+}
+
+func TestStreamDetailedReconnect(t *testing.T) {
+	start, end := 5, 20
+	rec := &fakeRec{failOn: map[int]bool{2: true}, results: []sdk.Response{
+		{Tokens: []sdk.Token{{Text: "one", IsFinal: true, StartMs: &start, EndMs: &end, Confidence: .2}, {Text: "draft"}}},
+		{Tokens: []sdk.Token{{Text: " two", IsFinal: true, StartMs: &start, EndMs: &end, Speaker: "A", Language: "en", Confidence: .9}, {Text: ".", IsFinal: true}}},
+	}}
+	useFake(t, rec)
+	audio := make(chan []byte, 2)
+	audio <- make([]byte, ChunkBytes(125))
+	audio <- make([]byte, ChunkBytes(250))
+	close(audio)
+	var seen []TimedToken
+	var batches []int
+	var text string
+	var ranges []LowConfRange
+	result, err := StreamDetailed(context.Background(), Options{LanguageHintsStrict: true, Diarization: true}, audio, Callbacks{
+		OnFinalTokens: func(tokens []TimedToken) {
+			batches = append(batches, len(tokens))
+			seen = append(seen, tokens...)
+			tokens[0].Text = "changed"
+		},
+		OnFinal: func(s string, low []LowConfRange) { text += s; ranges = append(ranges, low...) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.starts) != 2 || rec.sends != 3 {
+		t.Fatalf("sessions=%d sends=%d", len(rec.starts), rec.sends)
+	}
+	for _, opt := range rec.starts {
+		if !opt.LanguageHintsStrict || !opt.EnableSpeakerDiarization {
+			t.Fatal("missing session options")
+		}
+	}
+	want := []TimedToken{
+		{Text: "one", StartMs: 5, EndMs: 20, Confidence: .2},
+		{Text: " two", StartMs: 130, EndMs: 145, Speaker: "A", Language: "en", Confidence: .9},
+		{Text: ".", StartMs: 145, EndMs: 145},
+	}
+	if !slices.Equal(result.Tokens, want) || !slices.Equal(seen, want) || !slices.Equal(batches, []int{1, 2}) {
+		t.Fatalf("tokens=%+v callback=%+v batches=%v", result.Tokens, seen, batches)
+	}
+	if result.Text != "one two." || text != result.Text || !slices.Equal(ranges, []LowConfRange{{Start: 0, Len: 3}}) {
+		t.Fatalf("result=%q final=%q ranges=%v", result.Text, text, ranges)
 	}
 }

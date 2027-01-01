@@ -6,6 +6,7 @@ package soniox
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -23,11 +24,26 @@ const (
 // ChunkBytes is the byte size of a ms-millisecond PCM s16le mono chunk.
 func ChunkBytes(ms int) int { return SampleRate * 2 * ms / 1000 }
 
+// TimedToken is a final token on the input audio timeline.
+type TimedToken struct {
+	Text       string  `json:"text"`
+	StartMs    int     `json:"start_ms"`
+	EndMs      int     `json:"end_ms"`
+	Confidence float64 `json:"confidence"`
+	Speaker    string  `json:"speaker,omitempty"`
+	Language   string  `json:"language,omitempty"`
+	Segment    int     `json:"segment,omitempty"`
+}
+
 // TokenLite is the minimal token info the assembler needs.
 type TokenLite struct {
 	Text       string
 	IsFinal    bool
 	Confidence float64
+	StartMs    int
+	EndMs      int
+	Speaker    string
+	Language   string
 }
 
 // LowConfidenceWords groups the final tokens into whole words (Soniox tokens can be
@@ -165,6 +181,7 @@ func LowConfidenceRanges(tokens []TokenLite, threshold float64) []LowConfRange {
 type Assembler struct {
 	final   strings.Builder
 	partial string
+	tokens  []TimedToken
 }
 
 // AddResult processes one result message's tokens and returns the text newly
@@ -174,6 +191,10 @@ func (a *Assembler) AddResult(tokens []TokenLite) (newFinal string) {
 	partial := ""
 	for _, tk := range tokens {
 		if tk.IsFinal {
+			a.tokens = append(a.tokens, TimedToken{
+				Text: tk.Text, StartMs: tk.StartMs, EndMs: tk.EndMs,
+				Confidence: tk.Confidence, Speaker: tk.Speaker, Language: tk.Language,
+			})
 			a.final.WriteString(tk.Text)
 			nf.WriteString(tk.Text)
 		} else {
@@ -183,6 +204,9 @@ func (a *Assembler) AddResult(tokens []TokenLite) (newFinal string) {
 	a.partial = partial
 	return nf.String()
 }
+
+// Tokens returns an independent snapshot of finalized tokens.
+func (a *Assembler) Tokens() []TimedToken { return slices.Clone(a.tokens) }
 
 // Final returns the finalized transcript so far.
 func (a *Assembler) Final() string { return a.final.String() }

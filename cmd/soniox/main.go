@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -108,6 +109,9 @@ func cmdFile(args []string) {
 	lang := fs.String("lang", "el,en", "comma-separated language hints")
 	jobs := fs.Int("jobs", 0, "parallel segments (0 = auto)")
 	noClean := fs.Bool("no-clean", false, "skip the Gemini cleanup pass")
+	diarize := fs.Bool("diarize", false, "identify speakers")
+	strictLang := fs.Bool("strict-lang", false, "restrict recognition to language hints")
+	tokens := fs.Bool("tokens", false, "print raw transcript and timed tokens as JSON, skipping cleanup")
 	// accept the path either before or after the flags
 	var path string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -128,17 +132,29 @@ func cmdFile(args []string) {
 		log.Fatal(err)
 	}
 	res, err := transcribe.File(ctx, path, transcribe.FileOptions{
-		Key:       key,
-		Langs:     splitComma(*lang),
-		Jobs:      *jobs,
-		Cleanup:   !*noClean,
-		GeminiKey: config.GeminiKey(),
+		Key:                 key,
+		Langs:               splitComma(*lang),
+		Jobs:                *jobs,
+		Cleanup:             !*noClean && !*tokens,
+		IncludeTokens:       *tokens,
+		Diarization:         *diarize,
+		LanguageHintsStrict: *strictLang,
+		GeminiKey:           config.GeminiKey(),
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(os.Stderr, "[%.0fs audio · %d segments · %d jobs]\n",
 		res.Duration, res.Segments, res.Jobs)
+	if *tokens {
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"model": res.Model, "duration_s": res.Duration, "segments": res.Segments,
+			"jobs": res.Jobs, "raw": res.Raw, "tokens": res.Tokens,
+		}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	fmt.Println(res.Cleaned)
 }
 

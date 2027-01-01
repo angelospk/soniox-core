@@ -103,3 +103,17 @@ func TestLowConfidenceRangesGreekUTF16(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestAssemblerTokens(t *testing.T) {
+	var a Assembler
+	a.AddResult([]TokenLite{{Text: "one", IsFinal: true, StartMs: 7, EndMs: 19, Speaker: "A", Language: "en", Confidence: .8}, {Text: "draft"}})
+	want := TimedToken{Text: "one", StartMs: 7, EndMs: 19, Speaker: "A", Language: "en", Confidence: .8}
+	got := a.Tokens()
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("tokens = %+v", got)
+	}
+	got[0].Text = "changed"
+	if a.Tokens()[0] != want {
+		t.Fatal("Tokens exposed assembler storage")
+	}
+}

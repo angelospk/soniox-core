@@ -3,6 +3,7 @@ package soniox
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,12 +29,14 @@ var (
 
 // Options configure a streaming session.
 type Options struct {
-	APIKey            string                 // static key
-	APIKeyFunc        func() (string, error) // dynamic key; wins over APIKey
-	Langs             []string
-	EndpointDetection bool // false for continuous dictation / whole files
-	Diarization       bool
-	LowConfThreshold  float64 // words below this min-confidence are flagged (0 → default)
+	APIKey              string                 // static key
+	APIKeyFunc          func() (string, error) // dynamic key; wins over APIKey
+	Langs               []string
+	EndpointDetection   bool // false for continuous dictation / whole files
+	Diarization         bool
+	LanguageHintsStrict bool
+	ContextTerms        []string
+	LowConfThreshold    float64 // words below this min-confidence are flagged (0 → default)
 }
 
 // defaultLowConf is used when Options.LowConfThreshold is unset. Conservative so the
@@ -42,24 +45,37 @@ const defaultLowConf = 0.5
 
 // Callbacks receive incremental text during a stream.
 type Callbacks struct {
-	OnFinal     func(text string, lowConf []LowConfRange) // lowConf: char ranges (UTF-16) in text finalized with low STT confidence
-	OnPartial   func(tail string)
-	OnReconnect func(attempt int) // fired before each reconnect attempt
+	OnFinal       func(text string, lowConf []LowConfRange) // lowConf: char ranges (UTF-16) in text finalized with low STT confidence
+	OnFinalTokens func([]TimedToken)
+	OnPartial     func(tail string)
+	OnReconnect   func(attempt int) // fired before each reconnect attempt
 }
 
 // Stream runs a transcription session and auto-reconnects on a mid-stream drop
 // (network blip, temp-key expiry) until the caller closes audio or retries are
 // exhausted. It returns the full transcript assembled across reconnects.
 func Stream(ctx context.Context, opt Options, audio <-chan []byte, cb Callbacks) (string, error) {
+	result, err := StreamDetailed(ctx, opt, audio, cb)
+	return result.Text, err
+}
+
+type StreamResult struct {
+	Text   string
+	Tokens []TimedToken
+}
+
+// StreamDetailed also returns final tokens timed from the start of the stream.
+func StreamDetailed(ctx context.Context, opt Options, audio <-chan []byte, cb Callbacks) (StreamResult, error) {
 	var (
-		mu          sync.Mutex
-		asm         Assembler
-		inputClosed atomic.Bool
-		lastErr     error
-		carry       []byte // chunk whose send failed; resent by the next session
+		priorSentBytes int64
+		mu             sync.Mutex
+		asm            Assembler
+		inputClosed    atomic.Bool
+		lastErr        error
+		carry          []byte // chunk whose send failed; resent by the next session
 	)
 	for attempt := 0; ; attempt++ {
-		clean, err := runSession(ctx, opt, &mu, &asm, audio, cb, &inputClosed, &carry)
+		clean, err := runSession(ctx, opt, &mu, &asm, audio, cb, &inputClosed, &carry, &priorSentBytes)
 		if clean {
 			lastErr = nil
 			break
@@ -79,17 +95,17 @@ func Stream(ctx context.Context, opt Options, audio <-chan []byte, cb Callbacks)
 		case <-time.After(backoff(attempt)):
 		case <-ctx.Done():
 			lastErr = ctx.Err()
-			return finalText(&mu, &asm), lastErr
+			return finalResult(&mu, &asm), lastErr
 		}
 	}
-	return finalText(&mu, &asm), lastErr
+	return finalResult(&mu, &asm), lastErr
 }
 
 // runSession runs a single SDK session. clean is true only on a normal finish
 // (OnFinished). On a drop it returns clean=false with the error; the audio
 // channel is left open so the caller can reconnect.
 func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler,
-	audio <-chan []byte, cb Callbacks, inputClosed *atomic.Bool, carry *[]byte) (bool, error) {
+	audio <-chan []byte, cb Callbacks, inputClosed *atomic.Bool, carry *[]byte, priorSentBytes *int64) (bool, error) {
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -102,17 +118,48 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 	)
 	done := func() { once.Do(func() { close(finished) }) }
 
+	// Sessions run sequentially. The sender joins before the next session starts.
+	baseOffsetMs := int(*priorSentBytes * 1000 / (SampleRate * 2))
+	lastEndMs := baseOffsetMs
+	mu.Lock()
+	if n := len(asm.tokens); n > 0 && asm.tokens[n-1].EndMs > lastEndMs {
+		lastEndMs = asm.tokens[n-1].EndMs
+	}
+	mu.Unlock()
 	client := newClient(sdk.ClientOptions{
 		APIKey:     opt.APIKey,
 		APIKeyFunc: opt.APIKeyFunc,
 		KeepAlive:  true,
 		OnResult: func(r *sdk.Response) {
-			toks := make([]TokenLite, 0, len(r.Tokens))
-			for _, tk := range r.Tokens {
-				toks = append(toks, TokenLite{Text: tk.Text, IsFinal: tk.IsFinal, Confidence: tk.Confidence})
-			}
 			mu.Lock()
+			toks := make([]TokenLite, 0, len(r.Tokens))
+			curEnd := lastEndMs
+			for _, tk := range r.Tokens {
+				start := curEnd
+				if tk.StartMs != nil {
+					start = max(0, baseOffsetMs+*tk.StartMs)
+				}
+				end := start
+				if tk.EndMs != nil {
+					end = max(start, baseOffsetMs+*tk.EndMs)
+				}
+				if tk.StartMs != nil || tk.EndMs != nil {
+					if end > curEnd {
+						curEnd = end
+					}
+					if tk.IsFinal && end > lastEndMs {
+						lastEndMs = end
+					}
+				}
+				toks = append(toks, TokenLite{Text: tk.Text, IsFinal: tk.IsFinal, Confidence: tk.Confidence,
+					StartMs: start, EndMs: end, Speaker: tk.Speaker, Language: tk.Language})
+			}
+			before := len(asm.tokens)
 			nf := asm.AddResult(toks)
+			var finals []TimedToken
+			if cb.OnFinalTokens != nil {
+				finals = slices.Clone(asm.tokens[before:])
+			}
 			partial := asm.Partial()
 			mu.Unlock()
 			if nf != "" && cb.OnFinal != nil {
@@ -121,6 +168,9 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 					thr = defaultLowConf
 				}
 				cb.OnFinal(nf, LowConfidenceRanges(toks, thr))
+			}
+			if len(finals) > 0 {
+				cb.OnFinalTokens(finals)
 			}
 			if cb.OnPartial != nil {
 				cb.OnPartial(partial)
@@ -150,15 +200,20 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 		},
 	})
 
-	if err := client.Start(ctx, sdk.SessionOptions{
+	sessOpts := sdk.SessionOptions{
 		Model:                    Model,
 		AudioFormat:              AudioFormat,
 		SampleRate:               SampleRate,
 		NumChannels:              NumChannels,
 		LanguageHints:            opt.Langs,
+		LanguageHintsStrict:      opt.LanguageHintsStrict,
 		EnableEndpointDetection:  opt.EndpointDetection,
 		EnableSpeakerDiarization: opt.Diarization,
-	}); err != nil {
+	}
+	if len(opt.ContextTerms) > 0 {
+		sessOpts.Context = &sdk.Context{Terms: opt.ContextTerms}
+	}
+	if err := client.Start(ctx, sessOpts); err != nil {
 		return false, err
 	}
 
@@ -169,10 +224,18 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 	// the rest of the dictation was dropped.
 	first := *carry
 	*carry = nil
+	var sentBytes int64
+	send := func(chunk []byte) error {
+		if err := client.SendAudio(chunk); err != nil {
+			return err
+		}
+		sentBytes += int64(len(chunk))
+		return nil
+	}
 	pumped := make(chan struct{})
 	go func() {
 		defer close(pumped)
-		pump(sessionCtx, audio, first, client.SendAudio,
+		pump(sessionCtx, audio, first, send,
 			func() { inputClosed.Store(true); client.Stop() },
 			func(err error, chunk []byte) {
 				mu.Lock()
@@ -200,6 +263,7 @@ func runSession(ctx context.Context, opt Options, mu *sync.Mutex, asm *Assembler
 	<-pumped // a late send must not race the next session for carry or audio
 
 	mu.Lock()
+	*priorSentBytes += sentBytes
 	ok, e := finishedOK, sessErr
 	mu.Unlock()
 	return ok, e
@@ -235,8 +299,8 @@ func pump(ctx context.Context, audio <-chan []byte, first []byte,
 	}
 }
 
-func finalText(mu *sync.Mutex, asm *Assembler) string {
+func finalResult(mu *sync.Mutex, asm *Assembler) StreamResult {
 	mu.Lock()
 	defer mu.Unlock()
-	return asm.Full()
+	return StreamResult{Text: asm.Full(), Tokens: asm.Tokens()}
 }

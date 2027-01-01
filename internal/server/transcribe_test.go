@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/angelospk/soniox-core/internal/cleanup"
+	"github.com/angelospk/soniox-core/internal/soniox"
 	"github.com/angelospk/soniox-core/internal/transcribe"
 )
 
@@ -71,7 +72,10 @@ func writePref(t *testing.T, dir, name, content string) {
 func TestTranscribeKeepsExistingFields(t *testing.T) {
 	s := &Server{
 		KeyResolver: func(context.Context) (string, error) { return "key", nil },
-		TranscribeFile: func(context.Context, string, transcribe.FileOptions) (transcribe.Result, error) {
+		TranscribeFile: func(_ context.Context, _ string, opt transcribe.FileOptions) (transcribe.Result, error) {
+			if opt.IncludeTokens || opt.Diarization || opt.LanguageHintsStrict || opt.Jobs != 0 || opt.TargetSegSec != 0 {
+				t.Fatalf("legacy options: %+v", opt)
+			}
 			return transcribe.Result{Raw: "raw text", Cleaned: "raw text", Jobs: 2, Segments: 3, Duration: 42}, nil
 		},
 	}
@@ -82,6 +86,11 @@ func TestTranscribeKeepsExistingFields(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	got := decodeResponse(t, rec)
+	for _, field := range []string{"tokens", "stt_model"} {
+		if _, ok := got[field]; ok {
+			t.Fatalf("unexpected %s", field)
+		}
+	}
 	if got["raw"] != "raw text" || got["cleaned"] != "raw text" {
 		t.Fatalf("missing legacy text fields: %#v", got)
 	}
@@ -220,5 +229,36 @@ func TestTranscribeDrainsMalformedMultipartBeforeResponding(t *testing.T) {
 	}
 	if !reader.reachedEOF {
 		t.Fatal("handler returned before consuming the malformed request body")
+	}
+}
+
+func TestTranscribeTokenExport(t *testing.T) {
+	for _, tokens := range [][]soniox.TimedToken{nil, {{Text: "yes", Speaker: "A", StartMs: 15, EndMs: 65}}} {
+		s := &Server{
+			Langs: []string{"el"}, Cleanup: true, GeminiKey: "fake",
+			KeyResolver: func(context.Context) (string, error) { return "key", nil },
+			Clean: func(context.Context, string, string, cleanup.Options) cleanup.Result {
+				t.Fatal("unexpected cleanup")
+				return cleanup.Result{}
+			},
+			TranscribeFile: func(_ context.Context, _ string, opt transcribe.FileOptions) (transcribe.Result, error) {
+				if !opt.IncludeTokens || !opt.Diarization || !opt.LanguageHintsStrict || !slices.Equal(opt.Langs, []string{"en"}) || opt.Jobs != 4 || opt.TargetSegSec != 90 {
+					t.Fatalf("options=%+v", opt)
+				}
+				return transcribe.Result{Raw: "yes", Model: soniox.Model, Tokens: tokens}, nil
+			},
+		}
+		req := multipartRequest(t, "test.wav", []byte("audio"))
+		req.URL.RawQuery = "tokens=1&diarization=1&lang=en&strict_lang=1&clean=0&jobs=4&seg_sec=90"
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		got := decodeResponse(t, rec)
+		exported, ok := got["tokens"].([]any)
+		if !ok || len(exported) != len(tokens) || got["stt_model"] != soniox.Model || got["cleaned"] != "yes" || got["lang"] != "en" || got["cleanup"].(map[string]any)["outcome"] != string(cleanup.Skipped) {
+			t.Fatalf("response=%v", got)
+		}
+		if len(exported) > 0 && exported[0].(map[string]any)["speaker"] != "A" {
+			t.Fatalf("tokens=%v", exported)
+		}
 	}
 }

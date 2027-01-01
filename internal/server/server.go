@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -274,26 +276,70 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	res, err := s.transcribeFile(r.Context(), tmp.Name(), transcribe.FileOptions{
-		Key: key, Langs: s.Langs,
-	})
+	enabled := func(name string) bool {
+		value := r.FormValue(name)
+		return value == "1" || strings.EqualFold(value, "true")
+	}
+	opt := transcribe.FileOptions{
+		Key: key, Langs: s.Langs, IncludeTokens: enabled("tokens"),
+		Diarization: enabled("diarization"), LanguageHintsStrict: enabled("strict_lang"),
+		Mode: strings.TrimSpace(r.FormValue("mode")),
+	}
+	if rawTerms := r.FormValue("terms"); rawTerms != "" {
+		for _, term := range strings.Split(rawTerms, ",") {
+			if term = strings.TrimSpace(term); term != "" {
+				opt.ContextTerms = append(opt.ContextTerms, term)
+			}
+		}
+	}
+	if raw := r.FormValue("lang"); raw != "" {
+		var langs []string
+		for _, lang := range strings.Split(raw, ",") {
+			if lang = strings.TrimSpace(lang); lang != "" {
+				langs = append(langs, lang)
+			}
+		}
+		if len(langs) > 0 {
+			opt.Langs = langs
+		}
+	}
+	if jobs, err := strconv.Atoi(r.FormValue("jobs")); err == nil && jobs > 0 {
+		opt.Jobs = min(jobs, 18)
+	}
+	if sec, err := strconv.ParseFloat(r.FormValue("seg_sec"), 64); err == nil && sec > 0 && !math.IsInf(sec, 0) {
+		opt.TargetSegSec = min(600, max(15, sec))
+	}
+	res, err := s.transcribeFile(r.Context(), tmp.Name(), opt)
 	if err != nil {
 		// The provider error can echo request data; never let the key reach the journal.
 		log.Printf("transcribe: %s", strings.ReplaceAll(err.Error(), key, "[key]"))
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	cleaned, meta := s.cleanText(r.Context(), res.Raw, false)
-	res.Cleaned = cleaned
+	var meta cleanupMeta
+	if clean := r.FormValue("clean"); clean == "0" || strings.EqualFold(clean, "false") {
+		res.Cleaned = res.Raw
+		meta = cleanupMeta{Outcome: cleanup.Skipped, Lang: strings.Join(opt.Langs, ",")}
+	} else {
+		res.Cleaned, meta = s.cleanText(r.Context(), res.Raw, false)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	response := map[string]any{
 		"raw": res.Raw, "cleaned": res.Cleaned,
 		"jobs": res.Jobs, "segments": res.Segments, "duration_s": res.Duration,
 		"profile": meta.Profile, "lang": meta.Lang, "model": meta.Model,
 		"cleanup": map[string]any{
 			"outcome": string(meta.Outcome), "reason": meta.Reason, "elapsedMs": meta.ElapsedMs,
 		},
-	})
+	}
+	if opt.IncludeTokens {
+		if res.Tokens == nil {
+			res.Tokens = []soniox.TimedToken{}
+		}
+		response["tokens"] = res.Tokens
+		response["stt_model"] = res.Model
+	}
+	json.NewEncoder(w).Encode(response)
 }
 
 func (s *Server) transcribeFile(ctx context.Context, path string, opt transcribe.FileOptions) (transcribe.Result, error) {
